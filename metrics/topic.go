@@ -17,6 +17,7 @@ const (
 	topicStreamEvents  = trace.TopicReaderStreamEvents | trace.TopicListenerStreamEvents
 	consumerLabel      = "consumer"
 	databaseLabel      = "database"
+	topicLabel         = "topic"
 	topicReaderPrefix  = "ydb.topic.reader."
 	messageUnit        = "{message}"
 	byteUnit           = "By"
@@ -26,6 +27,7 @@ type topicReaderVectors struct {
 	received, delivered, bytes, sessionErrors, queued, acknowledged CounterVec
 	bufferMessages, creditBalance                                   GaugeVec
 	counters, gauges                                                topicLabelFormat
+	durations                                                       topicReaderDurations
 }
 
 func topicReaderMetrics(config Config) internalConfig.TopicReaderMetricsFactory {
@@ -60,12 +62,13 @@ func newTopicReaderVectors(reader Config, details trace.Details) (v topicReaderV
 
 		return reader.WithSystem(scope).CounterVec(name, labels...)
 	}
-	messages := []string{endpointLabel, databaseLabel, "topic", consumerLabel, v.counters.readerName}
+	messages := []string{endpointLabel, databaseLabel, topicLabel, consumerLabel, v.counters.readerName}
 	if details&topicMessageEvents != 0 {
 		v.received = counter("received", "messages", messageUnit, messages...)
 		v.delivered = counter("delivered", "messages", messageUnit, messages...)
 		v.bytes = counter("received", "bytes", byteUnit, v.counters.streamNames()...)
 		v.registerGauges(reader)
+		v.durations = newTopicReaderDurations(reader)
 	}
 	if details&topicStreamEvents != 0 {
 		v.queued = counter("commit", "queued", messageUnit, messages...)
@@ -132,6 +135,7 @@ func (v *topicReaderVectors) bind(
 		}
 		m.BufferMessages = bindTopicGauge(v.bufferMessages.With(v.gauges.values(info)))
 		m.CreditBalance = bindTopicGauge(v.creditBalance.With(v.gauges.values(info)))
+		m.MessageDurations = v.durations.bind(info)
 	}
 	if details&topicStreamEvents != 0 {
 		m.BindCommit = v.bindCommits(labels)
@@ -163,7 +167,7 @@ func bindTopicMessages(vec CounterVec, labels map[string]string) func(string, in
 		counter, ok := byTopic.Load(topic)
 		if !ok {
 			values := maps.Clone(labels)
-			values["topic"] = topic
+			values[topicLabel] = topic
 			counter, _ = byTopic.LoadOrStore(topic, vec.With(values))
 		}
 		if counter, ok := counter.(Counter); ok {
@@ -183,7 +187,7 @@ func (v *topicReaderVectors) bindCommits(labels map[string]string) func(string) 
 			return pair
 		}
 		values := maps.Clone(labels)
-		values["topic"] = topic
+		values[topicLabel] = topic
 		pair := internalConfig.TopicCommitMetrics{
 			Queued:       bindCommitCounter(v.queued.With(maps.Clone(values))),
 			Acknowledged: bindCommitCounter(v.acknowledged.With(values)),

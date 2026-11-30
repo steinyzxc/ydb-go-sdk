@@ -155,13 +155,13 @@ func TestTopicReaderMetricDetails(t *testing.T) {
 		name                               string
 		details                            trace.Details
 		pullMessages, pullStream, listener bool
-		counters, gauges                   int
+		counters, gauges, timers           int
 	}{
-		{"disabled", trace.TopicReaderCustomerEvents, false, false, false, 0, 0},
-		{"pull messages", trace.TopicReaderMessageEvents, true, false, false, 3, 2},
-		{"pull stream", trace.TopicReaderStreamEvents, false, true, false, 3, 0},
-		{"listener", trace.TopicListenerStreamEvents, false, false, true, 6, 2},
-		{"all", trace.DetailsAll, true, true, true, 6, 2},
+		{"disabled", trace.TopicReaderCustomerEvents, false, false, false, 0, 0, 0},
+		{"pull messages", trace.TopicReaderMessageEvents, true, false, false, 3, 2, 2},
+		{"pull stream", trace.TopicReaderStreamEvents, false, true, false, 3, 0, 0},
+		{"listener", trace.TopicListenerStreamEvents, false, false, true, 6, 2, 2},
+		{"all", trace.DetailsAll, true, true, true, 6, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			details := tc.details
@@ -170,6 +170,7 @@ func TestTopicReaderMetricDetails(t *testing.T) {
 			details = ^details
 			require.Len(t, cfg.vectors, tc.counters)
 			require.Len(t, cfg.gauges, tc.gauges)
+			require.Len(t, cfg.timers, tc.timers)
 			if tc.counters == 0 {
 				require.Nil(t, factory)
 
@@ -181,6 +182,7 @@ func TestTopicReaderMetricDetails(t *testing.T) {
 			require.Equal(t, tc.pullMessages, pull.ReceivedBytes != nil)
 			require.Equal(t, tc.pullMessages, pull.BufferMessages != nil)
 			require.Equal(t, tc.pullMessages, pull.CreditBalance != nil)
+			require.Equal(t, tc.pullMessages, pull.MessageDurations != nil)
 			require.Equal(t, tc.pullStream, pull.SessionError != nil)
 			require.Equal(t, tc.pullStream, pull.BindCommit != nil)
 			listener := factory(internalConfig.TopicReaderLabels{}, true)
@@ -189,6 +191,7 @@ func TestTopicReaderMetricDetails(t *testing.T) {
 			require.Equal(t, tc.listener, listener.ReceivedBytes != nil)
 			require.Equal(t, tc.listener, listener.BufferMessages != nil)
 			require.Equal(t, tc.listener, listener.CreditBalance != nil)
+			require.Equal(t, tc.listener, listener.MessageDurations != nil)
 			require.Equal(t, tc.listener, listener.BindCommit != nil)
 			require.Equal(t, tc.listener, listener.SessionError != nil)
 		})
@@ -294,12 +297,14 @@ type topicTestConfig struct {
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
 	gauges  map[string]*topicTestGaugeVector
+	timers  map[string]*topicTestTimerVector
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
 	return topicTestConfig{
 		scope: "custom_ydb", mask: mask,
 		vectors: make(map[string]*topicTestVector), gauges: make(map[string]*topicTestGaugeVector),
+		timers: make(map[string]*topicTestTimerVector),
 	}
 }
 

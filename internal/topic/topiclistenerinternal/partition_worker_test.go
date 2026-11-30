@@ -309,6 +309,7 @@ func createTestBatchWithBufferBytes(t *testing.T, size int) *topicreadercommon.P
 		},
 		sessions,
 		topicreadercommon.NewMultiDecoder(),
+		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, batches, 1)
