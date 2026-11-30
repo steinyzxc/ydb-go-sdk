@@ -13,14 +13,16 @@ type Config struct {
 
 	Trace              *trace.Topic
 	ReaderMetrics      config.TopicReaderMetricsConfig
+	WriterMetrics      config.TopicWriterMetricsConfig
 	MaxGrpcMessageSize int
 }
 
 type Option func(c *Config)
 
-func WithReaderMetrics(common *config.Common, endpoint, database string) Option {
+func WithMetrics(common *config.Common, endpoint, database string) Option {
 	return func(c *Config) {
 		c.ReaderMetrics = config.NewTopicReaderMetricsConfig(common, endpoint, database)
+		c.WriterMetrics = config.NewTopicWriterMetricsConfig(common, endpoint, database)
 	}
 }
 

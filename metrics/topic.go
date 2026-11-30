@@ -53,15 +53,8 @@ func topicReaderMetrics(config Config) internalConfig.TopicReaderMetricsFactory 
 }
 
 func newTopicReaderVectors(reader Config, details trace.Details) (v topicReaderVectors) {
-	registry, descriptors := reader.(RegistryWithDescriptors)
-	v.counters = topicLabels(descriptors)
-	counter := func(scope, name, unit string, labels ...string) CounterVec {
-		if descriptors {
-			return registry.CounterVecWithDescriptor(topicReaderPrefix+scope+"."+name, unit, labels...)
-		}
-
-		return reader.WithSystem(scope).CounterVec(name, labels...)
-	}
+	counter, format := topicCounters(reader, topicReaderPrefix)
+	v.counters = format
 	messages := []string{endpointLabel, databaseLabel, topicLabel, consumerLabel, v.counters.readerName}
 	if details&topicMessageEvents != 0 {
 		v.received = counter("received", "messages", messageUnit, messages...)
@@ -95,16 +88,32 @@ func (v *topicReaderVectors) registerGauges(reader Config) {
 }
 
 type topicLabelFormat struct {
-	readerName, errorType string
-	optionalConsumer      bool
+	readerName, writerName, errorType string
+	optionalConsumer                  bool
 }
 
 func topicLabels(descriptors bool) topicLabelFormat {
 	if descriptors {
-		return topicLabelFormat{readerName: "reader.name", errorType: "error.type", optionalConsumer: true}
+		return topicLabelFormat{
+			readerName: "reader.name", writerName: "writer.name", errorType: "error.type", optionalConsumer: true,
+		}
 	}
 
-	return topicLabelFormat{readerName: "reader_name", errorType: "error_type"}
+	return topicLabelFormat{readerName: "reader_name", writerName: "writer_name", errorType: "error_type"}
+}
+
+type topicCounterFactory func(scope, name, unit string, labels ...string) CounterVec
+
+func topicCounters(cfg Config, prefix string) (topicCounterFactory, topicLabelFormat) {
+	registry, descriptors := cfg.(RegistryWithDescriptors)
+
+	return func(scope, name, unit string, labels ...string) CounterVec {
+		if descriptors {
+			return registry.CounterVecWithDescriptor(prefix+scope+"."+name, unit, labels...)
+		}
+
+		return cfg.WithSystem(scope).CounterVec(name, labels...)
+	}, topicLabels(descriptors)
 }
 
 func (f topicLabelFormat) streamNames() []string {
@@ -139,21 +148,25 @@ func (v *topicReaderVectors) bind(
 	}
 	if details&topicStreamEvents != 0 {
 		m.BindCommit = v.bindCommits(labels)
-		m.SessionError = func(retry bool, err error) {
-			if err == nil {
-				return
-			}
-			values := maps.Clone(labels)
-			values["retry_decision"] = "stop"
-			if retry {
-				values["retry_decision"] = "retry"
-			}
-			values["status_code"], values[v.counters.errorType] = topicErrorLabels(err)
-			v.sessionErrors.With(values).Inc()
-		}
+		m.SessionError = bindTopicSessionErrors(v.sessionErrors, labels, v.counters.errorType)
 	}
 
 	return m
+}
+
+func bindTopicSessionErrors(vec CounterVec, labels map[string]string, errorType string) func(bool, error) {
+	return func(retry bool, err error) {
+		if err == nil {
+			return
+		}
+		values := maps.Clone(labels)
+		values["retry_decision"] = "stop"
+		if retry {
+			values["retry_decision"] = "retry"
+		}
+		values["status_code"], values[errorType] = topicErrorLabels(err)
+		vec.With(values).Inc()
+	}
 }
 
 func bindTopicMessages(vec CounterVec, labels map[string]string) func(string, int) {
@@ -189,8 +202,8 @@ func (v *topicReaderVectors) bindCommits(labels map[string]string) func(string) 
 		values := maps.Clone(labels)
 		values[topicLabel] = topic
 		pair := internalConfig.TopicCommitMetrics{
-			Queued:       bindCommitCounter(v.queued.With(maps.Clone(values))),
-			Acknowledged: bindCommitCounter(v.acknowledged.With(values)),
+			Queued:       bindTopicCounter(v.queued.With(maps.Clone(values))),
+			Acknowledged: bindTopicCounter(v.acknowledged.With(values)),
 		}
 		byTopic[topic] = pair
 
@@ -198,7 +211,7 @@ func (v *topicReaderVectors) bindCommits(labels map[string]string) func(string) 
 	}
 }
 
-func bindCommitCounter(counter Counter) func(int64) {
+func bindTopicCounter(counter Counter) func(int64) {
 	var add func(int64)
 	switch counter := counter.(type) {
 	case interface{ Add(delta int64) }:

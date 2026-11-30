@@ -2,6 +2,7 @@ package topicclientinternal
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,65 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader"
 )
+
+func TestWriterConfigBindsNamedWriters(t *testing.T) {
+	var common config.Common
+	var bindings []config.TopicWriterLabels
+	var messages, bytes, written, failures [2]int64
+	for i := range messages {
+		config.AddTopicWriterMetrics(&common, func(info config.TopicWriterLabels) config.TopicWriterMetrics {
+			bindings = append(bindings, info)
+
+			return config.TopicWriterMetrics{
+				Sending: func(n, size int64) {
+					messages[i] += n
+					bytes[i] += size
+				},
+				Written: func(n int64) { written[i] += n },
+				SessionError: func(retry bool, err error) {
+					require.True(t, retry)
+					require.EqualError(t, err, "retry")
+					failures[i]++
+				},
+			}
+		})
+	}
+	client := New(context.Background(), nil, nil, topic.WithMetrics(&common, "host:2135", "root/../db"))
+	config.AddTopicWriterMetrics(&common, func(config.TopicWriterLabels) config.TopicWriterMetrics {
+		t.Fatal("writer used a registry added after client creation")
+
+		return config.TopicWriterMetrics{}
+	})
+	for _, opts := range [][]topicoptions.WriterOption{
+		nil, {topicoptions.WithWriterName("overridden"), topicoptions.WithWriterName("")},
+	} {
+		m := client.createWriterConfig("orders", opts).Metrics
+		require.Nil(t, m.Sending)
+		require.Nil(t, m.Written)
+		require.Nil(t, m.SessionError)
+	}
+	require.Empty(t, bindings)
+
+	const name = " orders/v2 "
+	opts := []topicoptions.WriterOption{topicoptions.WithWriterName("overridden"), topicoptions.WithWriterName(name)}
+	for _, path := range []string{"group/../orders", "/db//orders/"} {
+		cfg := client.createWriterConfig(path, opts)
+		require.Equal(t, path, cfg.Topic())
+		cfg.Metrics.Sending(3, 23)
+		cfg.Metrics.Written(2)
+		cfg.Metrics.SessionError(true, errors.New("retry"))
+	}
+	require.Len(t, bindings, 4)
+	for _, info := range bindings {
+		require.Equal(t, config.TopicWriterLabels{
+			Endpoint: "host:2135", Database: "/db", Topic: "/db/orders", WriterName: name,
+		}, info)
+	}
+	require.Equal(t, [2]int64{6, 6}, messages)
+	require.Equal(t, [2]int64{46, 46}, bytes)
+	require.Equal(t, [2]int64{4, 4}, written)
+	require.Equal(t, [2]int64{2, 2}, failures)
+}
 
 func TestCommitOffsetErrors(t *testing.T) {
 	withSessionID := []topicoptions.CommitOffsetOption{

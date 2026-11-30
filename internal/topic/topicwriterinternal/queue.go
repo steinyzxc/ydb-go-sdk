@@ -30,8 +30,10 @@ const (
 )
 
 type messageQueue struct {
+	// OnAckReceived releases queue capacity on ACK and on close.
 	OnAckReceived func(count int)
 	AckCallback   func(seqNo int64)
+	onWritten     func(count int64)
 
 	hasNewMessages empty.Chan
 	closedErr      error
@@ -161,6 +163,9 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 
 		if q.OnAckReceived != nil {
 			q.OnAckReceived(ackReceivedCounter)
+		}
+		if q.onWritten != nil && ackReceivedCounter > 0 {
+			q.onWritten(int64(ackReceivedCounter))
 		}
 	}()
 	if q.closed {

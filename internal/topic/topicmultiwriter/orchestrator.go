@@ -1,6 +1,7 @@
 package topicmultiwriter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -83,11 +84,7 @@ func newOrchestrator(
 	}
 
 	o.buf = newInflightBuffer(ctx, o.mu, writerCfg, func() error { return o.getResultErr() })
-	o.ackReceiver = newAckReceiver(func(partitionID, seqNo int64) {
-		o.mu.WithLock(func() {
-			o.onAckReceivedNeedLock(partitionID, seqNo)
-		})
-	})
+	o.ackReceiver = newAckReceiver(o.onAckReceived)
 	o.partitionSplitReceiver = newPartitionSplitReceiver(
 		o.onPartitionSplit,
 		o.stopWithError,
@@ -257,6 +254,9 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 		return err
 	}
 	acquired = false
+	if sending := o.writerCfg.Metrics.Sending; sending != nil {
+		sending(1, int64(msg.BufUncompressedSize))
+	}
 
 	return nil
 }
@@ -287,6 +287,11 @@ func (o *orchestrator) enqueueMessage(ctx context.Context, msg message, autoSetS
 
 		retry := false
 		o.mu.WithLock(func() {
+			if o.ctx.Err() != nil {
+				err = cmp.Or(o.err, ErrAlreadyClosed)
+
+				return
+			}
 			retry, err = o.assignSeqNoNeedLock(&msg, autoSetSeqNo)
 			if retry || err != nil {
 				return
@@ -438,15 +443,28 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 	return nil
 }
 
-func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) {
+func (o *orchestrator) onAckReceived(partitionID, seqNo int64) {
+	written := xsync.WithLock(o.mu, func() int64 {
+		return o.onAckReceivedNeedLock(partitionID, seqNo)
+	})
+	o.recordWritten(written)
+}
+
+func (o *orchestrator) recordWritten(count int64) {
+	if written := o.writerCfg.Metrics.Written; written != nil && count > 0 {
+		written(count)
+	}
+}
+
+func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) int64 {
 	indexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
-	if !ok {
-		return
+	if !ok || o.ctx.Err() != nil {
+		return 0
 	}
 
 	message := indexChain.Front()
 	if message == nil {
-		return
+		return 0
 	}
 
 	if message.Value.Value.SeqNo != 0 && message.Value.Value.SeqNo != seqNo {
@@ -473,6 +491,8 @@ func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) {
 	if len(o.buf.pendingMessagesIndex) > 0 || (partition != nil && partition.PendingResend == 0) {
 		o.sender.wakeup()
 	}
+
+	return 1
 }
 
 func (o *orchestrator) addNewPartitions(
@@ -533,10 +553,10 @@ func (o *orchestrator) reserveSeqNoNeedLock(partitionID, seqNo int64) error {
 func (o *orchestrator) scheduleResendMessages(
 	partitionID,
 	maxSeqNo int64,
-) (err error) {
+) (written int64, err error) {
 	inFlightIndexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
 	if !ok {
-		return nil
+		return 0, nil
 	}
 
 	var (
@@ -551,18 +571,22 @@ func (o *orchestrator) scheduleResendMessages(
 		msg := iter.Value.Value
 		if msg.SeqNo <= maxSeqNo {
 			if msg.ackReceived {
+				inFlightIndexChain.Remove(iter)
 				o.buf.sweep()
 
 				continue
 			}
 
-			o.onAckReceivedNeedLock(partitionID, msg.SeqNo)
+			if o.onAckReceivedNeedLock(partitionID, msg.SeqNo) == 0 {
+				return written, cmp.Or(o.err, ErrAlreadyClosed)
+			}
+			written++
 
 			continue
 		}
 
 		if err := o.rechoosePartition(&msg); err != nil {
-			return err
+			return written, err
 		}
 
 		iter.Value.Value.PartitionID = msg.PartitionID
@@ -598,7 +622,7 @@ func (o *orchestrator) scheduleResendMessages(
 		o.sender.wakeup()
 	}
 
-	return nil
+	return written, nil
 }
 
 func (o *orchestrator) describeTopicWithRetries(splitPartitionID int64) (topictypes.TopicDescription, error) {
@@ -677,6 +701,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 		return err
 	}
 	o.currentSeqNo.advance(lastSeqNo)
+	var written int64
 	o.mu.WithLock(func() {
 		partition := o.partitions[partitionID]
 		if partition == nil {
@@ -685,10 +710,8 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			return
 		}
 
-		err = o.scheduleResendMessages(partitionID, lastSeqNo)
-		if err != nil {
-			resultErr = err
-
+		written, resultErr = o.scheduleResendMessages(partitionID, lastSeqNo)
+		if resultErr != nil {
 			return
 		}
 
@@ -700,6 +723,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			childPartition.seqNoReady = nil
 		}
 	})
+	o.recordWritten(written)
 
 	return resultErr
 }
@@ -716,9 +740,7 @@ func (o *orchestrator) probePartitionSeqNo(partitionID int64) (int64, error) {
 
 	// Each partition has its own ProducerID. An ancestor's SeqNo cannot
 	// acknowledge a message sent to this partition after a process restart.
-	cfg := *o.writerCfg
-	cfg.MultiMode = true
-	topicwriterinternal.WithProducerID(o.writerPool.getProducerID(partitionID))(&cfg)
+	cfg := o.writerPool.childConfig(partitionID)
 	probe, err := o.multiWriterCfg.writersFactory.Create(cfg)
 	if err != nil {
 		return 0, err

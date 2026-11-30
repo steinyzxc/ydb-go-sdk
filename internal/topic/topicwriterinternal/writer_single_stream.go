@@ -64,17 +64,27 @@ type SingleStreamWriter struct {
 	PartitionID         int64
 	closeCompleted      empty.Chan
 	closed              atomic.Bool
+	sessionFailure      bool
 	LastSeqNumRequested bool
 }
 
 func NewSingleStreamWriter(
-	ctxForPProfLabelsOnly context.Context,
+	connectCtx context.Context,
 	cfg SingleStreamWriterConfig, //nolint:gocritic
+	stopConnectTimeout func() bool,
 ) (*SingleStreamWriter, error) {
-	res := newSingleStreamWriterStopped(ctxForPProfLabelsOnly, cfg)
+	res := newSingleStreamWriterStopped(connectCtx, cfg)
 
-	if err := res.initStream(); err != nil {
-		_ = res.close(context.Background(), err)
+	err := res.initStream()
+	if err == nil {
+		if !stopConnectTimeout() {
+			// A buffered init response can arrive while the timeout is canceling the stream.
+			<-connectCtx.Done()
+		}
+		err = context.Cause(connectCtx)
+	}
+	if err != nil {
+		_ = res.close(context.Background(), err, true)
 
 		return nil, err
 	}
@@ -98,13 +108,14 @@ func newSingleStreamWriterStopped(
 	}
 }
 
-func (w *SingleStreamWriter) close(ctx context.Context, reason error) error {
+func (w *SingleStreamWriter) close(ctx context.Context, reason error, sessionFailure bool) error {
 	if !w.closed.CompareAndSwap(false, true) {
 		return xerrors.WithStackTrace(errSingleStreamWriterDoubleClose)
 	}
 
 	defer close(w.closeCompleted)
 	w.closeReason = reason
+	w.sessionFailure = sessionFailure
 
 	resErr := w.cfg.stream.CloseSend()
 	bgWaitErr := w.background.Close(ctx, reason)
@@ -115,12 +126,12 @@ func (w *SingleStreamWriter) close(ctx context.Context, reason error) error {
 	return resErr
 }
 
-func (w *SingleStreamWriter) WaitClose(ctx context.Context) error {
+func (w *SingleStreamWriter) WaitClose(ctx context.Context) (sessionFailure bool, err error) {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
 	case <-w.closeCompleted:
-		return w.closeReason
+		return w.sessionFailure, w.closeReason
 	}
 }
 
@@ -201,7 +212,7 @@ func (w *SingleStreamWriter) receiveMessagesLoop(ctx context.Context) {
 		mess, err := w.cfg.stream.Recv()
 		if err != nil {
 			err = xerrors.WithStackTrace(fmt.Errorf("ydb: failed to receive message from write stream: %w", err))
-			_ = w.close(ctx, err)
+			_ = w.close(ctx, err, true)
 
 			return
 		}
@@ -217,11 +228,11 @@ func (w *SingleStreamWriter) receiveMessagesLoop(ctx context.Context) {
 				m.PartitionID,
 				m,
 			)
-			if err = w.cfg.queue.AcksReceived(m.Acks); err != nil && !errors.Is(err, errCloseClosedMessageQueue) {
+			if err = w.cfg.queue.AcksReceived(m.Acks); err != nil {
 				reason := xerrors.WithStackTrace(err)
 				closeCtx, closeCtxCancel := xcontext.WithCancel(ctx)
 				closeCtxCancel()
-				_ = w.close(closeCtx, reason)
+				_ = w.close(closeCtx, reason, !errors.Is(err, errAckOnClosedMessageQueue))
 
 				return
 			}
@@ -249,19 +260,19 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 	for {
 		messages, err := w.cfg.queue.GetMessagesForSend(ctx)
 		if err != nil {
-			_ = w.close(ctx, err)
+			_ = w.close(ctx, err, false)
 
 			return
 		}
 
 		targetCodec, err := w.Encoder.CompressMessages(messages)
 		if err != nil {
-			_ = w.close(ctx, err)
+			_ = w.close(ctx, err, false)
 
 			return
 		}
 
-		err = sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
+		sessionFailure, err := sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
 
 		logCtx := w.cfg.LogContext
 		onSentComplete := gtrace.TopicOnWriterSendMessages(
@@ -277,7 +288,7 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 
 		if err != nil {
 			err = xerrors.WithStackTrace(fmt.Errorf("ydb: error send message to topic stream: %w", err))
-			_ = w.close(ctx, err)
+			_ = w.close(ctx, err, sessionFailure)
 
 			return
 		}
@@ -336,14 +347,14 @@ func sendMessagesToStream(
 	maxBytesPerMessage int,
 	targetCodec rawtopiccommon.Codec,
 	messages []messageWithDataContent,
-) error {
+) (sessionFailure bool, err error) {
 	if len(messages) == 0 {
-		return nil
+		return false, nil
 	}
 
 	request, err := createWriteRequest(messages, targetCodec)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	var rest *rawtopicwriter.WriteRequest
@@ -351,12 +362,12 @@ func sendMessagesToStream(
 		request, rest = cutRequestBytes(request, maxBytesPerMessage)
 		err = stream.Send(request)
 		if err != nil {
-			return xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
+			return true, xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
 		}
 		request = rest
 	}
 
-	return nil
+	return false, nil
 }
 
 func cutRequestBytes(req *rawtopicwriter.WriteRequest, maxBytes int) (head, rest *rawtopicwriter.WriteRequest) {

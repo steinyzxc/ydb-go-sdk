@@ -485,5 +485,8 @@ func (c *Client) createWriterConfig(
 
 	options = append(options, opts...)
 
-	return topicwriterinternal.NewWriterReconnectorConfig(options...)
+	cfg := topicwriterinternal.NewWriterReconnectorConfig(options...)
+	cfg.Metrics = c.cfg.WriterMetrics.Bind(cfg.Topic(), cfg.WriterName)
+
+	return cfg
 }

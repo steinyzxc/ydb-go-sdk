@@ -12,11 +12,15 @@ func WithTraces(config Config) ydb.Option {
 		return nil
 	}
 	config = config.WithSystem("ydb")
-	topicMetrics := topicReaderMetrics(config)
+	readerMetrics := topicReaderMetrics(config)
+	writerMetrics := topicWriterMetrics(config)
 
 	return ydb.MergeOptions(
 		ydb.With(configPkg.WithBuildInfo(observability.MetricsChainName, observability.MetricsChainVersion)),
-		ydb.With(func(c *configPkg.Config) { internalConfig.AddTopicReaderMetrics(&c.Common, topicMetrics) }),
+		ydb.With(func(c *configPkg.Config) {
+			internalConfig.AddTopicReaderMetrics(&c.Common, readerMetrics)
+			internalConfig.AddTopicWriterMetrics(&c.Common, writerMetrics)
+		}),
 		ydb.WithTraceDriver(driver(config)),
 		ydb.WithTraceTable(table(config)),
 		ydb.WithTraceQuery(query(config)),

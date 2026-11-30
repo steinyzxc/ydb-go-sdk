@@ -1,4 +1,6 @@
-# Topic reader and listener metrics
+# Topic metrics
+
+## Readers and listeners
 
 Pull readers and listeners share six cumulative counters, two gauges, and two histograms. Each series carries the configured `endpoint`, normalized `database` path, optional `consumer`, and `reader.name`. Set the name with `topicoptions.WithReaderName` or `topicoptions.WithListenerReaderName`. An empty or omitted name becomes `default`. Readers with identical labels contribute to the same series.
 
@@ -31,10 +33,29 @@ Go topic messages decode lazily. Reading a compressed message to EOF or to its f
 
 `metrics.WithTraces` reads the topic detail mask once when the option is created. For pull readers, `trace.TopicReaderMessageEvents` enables received and delivered messages, received bytes, both gauges, and both histograms. `trace.TopicReaderStreamEvents` enables the commit counters and session errors. For listeners, `trace.TopicListenerStreamEvents` enables all ten instruments.
 
-Registries can implement `metrics.RegistryWithDescriptors` for counters and `metrics.RegistryWithGaugeDescriptors` for gauges independently. Each capability supplies the corresponding instruments with the names and units above and omits the `consumer` attribute for readers without a consumer. The legacy registration methods build names through `WithSystem` using the registry's separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
+## Writers
+
+Set `topicoptions.WithWriterName` to a non-empty, stable name to enable metrics for a logical writer. The SDK preserves the name verbatim. Each series carries `endpoint`, the normalized `database` and `topic` paths, and `writer.name`. Relative topic paths resolve against the database. Writers with identical labels contribute to the same counters across writers, reconnects, and partition streams.
+
+| Counter | Unit | Additional labels | What it measures |
+| --- | --- | --- | --- |
+| `ydb.topic.writer.sending.messages` | `{message}` | | Messages admitted to the writer queue |
+| `ydb.topic.writer.sending.bytes` | `By` | | Uncompressed payload bytes in admitted messages, excluding metadata and protocol overhead |
+| `ydb.topic.writer.written.messages` | `{message}` | | Admitted messages acknowledged by the server, including duplicate and transactional acknowledgement statuses |
+| `ydb.topic.writer.session.errors` | `{error}` | `retry_decision`, `status_code`, `error.type` | Stream failures classified by the writer's retry policy, using the same labels as reader session errors |
+
+Admission counts each message once, including when a later send retries or a write times out waiting for an acknowledgement. A multiwriter counts admissions and acknowledgements at the logical writer. Its child streams report their session failures with the parent's labels. A transactional acknowledgement counts when the server accepts the message in the transaction, before the transaction commits.
+
+`trace.TopicWriterStreamEvents` enables the sending and written counters. `trace.TopicWriterStreamLifeCycleEvents` enables the session-error counter. The SDK snapshots both settings when `metrics.WithTraces` creates the option.
+
+A retry is counted when backoff completes and the writer proceeds to a replacement attempt.
+
+## Registry compatibility
+
+Registries can implement `metrics.RegistryWithDescriptors` for counters and `metrics.RegistryWithGaugeDescriptors` for gauges independently. Each capability supplies the corresponding instruments with the names and units above and omits the `consumer` attribute for readers without a consumer. The legacy registration methods build names through `WithSystem` using the registry's separator and receive `reader_name`, `writer_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
 
 The duration histograms use `TimerVec` and pass Go durations to `Timer.Record`. Registries build timer names with their configured separator and receive the fixed labels `reader_name` and `error_type`. Successful reads have an empty `error_type`, and readers without a consumer have an empty `consumer`.
 
-Message, byte, and commit counters use one `Add(int64)` call per positive update, falling back to `Add(float64)` when available. Counters implementing only `Inc()` receive session-error updates, one per decision. The SDK tracks pending commit spans only for topics whose acknowledgement counter supports batched updates. The SDK records metrics synchronously on the reader and listener paths. Custom registry methods must return promptly without panicking or calling driver, reader, or listener lifecycle methods such as `Close`.
+Message, byte, and commit counters use one `Add(int64)` call per positive update, falling back to `Add(float64)` when available. Counters implementing only `Inc()` receive session-error updates, one per decision. The SDK tracks pending commit spans only for topics whose acknowledgement counter supports batched updates. The SDK records metrics synchronously on the reader, listener, and writer paths. Custom registry methods must return promptly without panicking or calling driver, reader, listener, or writer lifecycle methods such as `Close`.
 
-The OpenTelemetry adapter v0.11.1 implements only `Inc()` on counters and uses legacy naming. Support for the five bulk counters and the canonical instrument names and units is included in the [OpenTelemetry adapter change](https://github.com/ydb-platform/ydb-go-sdk-otel/pull/37).
+The OpenTelemetry adapter v0.11.1 implements only `Inc()` on counters and uses legacy naming. Support for batched counters and canonical instrument names and units is included in the [OpenTelemetry adapter change](https://github.com/ydb-platform/ydb-go-sdk-otel/pull/37).

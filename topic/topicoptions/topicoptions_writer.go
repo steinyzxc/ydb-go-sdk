@@ -16,6 +16,16 @@ import (
 // WriterOption options for a topic writer
 type WriterOption = topicwriterinternal.PublicWriterOption
 
+// WithWriterName sets the writer.name metric attribute for this logical writer and its partition writers.
+// Choose a stable name to group writers using the same topic. An empty or omitted name disables writer metrics.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithWriterName(name string) WriterOption {
+	return func(cfg *topicwriterinternal.WriterReconnectorConfig) {
+		cfg.WriterName = name
+	}
+}
+
 // WriteSessionMetadata set key-value metadata for write session.
 // The metadata will allow for messages of the session in topic reader.
 type WriteSessionMetadata map[string]string

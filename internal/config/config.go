@@ -12,6 +12,7 @@ var defaultRetryBudget = budget.Limited(-1)
 
 type Common struct {
 	topicReaderMetrics   []TopicReaderMetricsFactory
+	topicWriterMetrics   []TopicWriterMetricsFactory
 	operationTimeout     time.Duration
 	operationCancelAfter time.Duration
 	disableAutoRetry     bool
