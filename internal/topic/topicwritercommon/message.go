@@ -62,6 +62,7 @@ func NewPartitioningWithPartitionID(id int64) PublicFuturePartitioning {
 type MessageWithDataContent struct {
 	PublicMessage
 
+	Timing              *MessageTiming
 	DataWasRead         bool
 	HasRawContent       bool
 	HasEncodedContent   bool
@@ -129,7 +130,7 @@ func (m *MessageWithDataContent) encodeRawContent(codec rawtopiccommon.Codec) ([
 
 	m.BufEncoded.Reset()
 
-	_, err := m.Encoders.EncodeBytes(codec, &m.BufEncoded, m.RawBuf.Bytes())
+	_, err := m.Encoders.encodeBytes(codec, &m.BufEncoded, m.RawBuf.Bytes(), m.Timing)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"ydb: failed to compress message, codec '%v': %w",
@@ -169,7 +170,7 @@ func (m *MessageWithDataContent) readDataToTargetCodec(codec rawtopiccommon.Code
 		reader = &bytes.Reader{}
 	}
 
-	bytesCount, err := m.Encoders.Encode(codec, &m.BufEncoded, reader)
+	bytesCount, err := m.Encoders.encode(codec, &m.BufEncoded, reader, m.Timing)
 	if err != nil {
 		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"ydb: failed compress message with codec '%v': %w",

@@ -15,12 +15,14 @@ func topicWriterMetrics(cfg Config) internalConfig.TopicWriterMetricsFactory {
 	}
 
 	counter, format := topicCounters(writer, "ydb.topic.writer.")
-	names := []string{endpointLabel, databaseLabel, topicLabel, format.writerName}
+	names := format.writerNames()
 	var messages, bytes, written, sessionErrors CounterVec
+	var durations topicWriterDurations
 	if details&trace.TopicWriterStreamEvents != 0 {
 		messages = counter("sending", "messages", messageUnit, names...)
 		bytes = counter("sending", "bytes", byteUnit, names...)
 		written = counter("written", "messages", messageUnit, names...)
+		durations = newTopicWriterDurations(writer)
 	}
 	if details&trace.TopicWriterStreamLifeCycleEvents != 0 {
 		sessionErrors = counter("session", "errors", "{error}",
@@ -28,19 +30,28 @@ func topicWriterMetrics(cfg Config) internalConfig.TopicWriterMetricsFactory {
 	}
 
 	return func(info internalConfig.TopicWriterLabels) (m internalConfig.TopicWriterMetrics) {
-		labels := map[string]string{
-			endpointLabel: info.Endpoint, databaseLabel: info.Database,
-			topicLabel: info.Topic, format.writerName: info.WriterName,
-		}
+		labels := format.writerLabels(info)
 		if messages != nil {
 			m.Sending = bindTopicSending(messages.With(maps.Clone(labels)), bytes.With(maps.Clone(labels)))
 			m.Written = bindTopicCounter(written.With(maps.Clone(labels)))
+			durations.bind(info, &m)
 		}
 		if sessionErrors != nil {
 			m.SessionError = bindTopicSessionErrors(sessionErrors, labels, format.errorType)
 		}
 
 		return m
+	}
+}
+
+func (f topicLabelFormat) writerNames() []string {
+	return []string{endpointLabel, databaseLabel, topicLabel, f.writerName}
+}
+
+func (f topicLabelFormat) writerLabels(info internalConfig.TopicWriterLabels) map[string]string {
+	return map[string]string{
+		endpointLabel: info.Endpoint, databaseLabel: info.Database,
+		topicLabel: info.Topic, f.writerName: info.WriterName,
 	}
 }
 

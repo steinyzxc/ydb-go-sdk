@@ -3,6 +3,9 @@ package config
 import (
 	"path"
 	"slices"
+	"time"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 )
 
 type TopicWriterLabels struct {
@@ -10,9 +13,27 @@ type TopicWriterLabels struct {
 }
 
 type TopicWriterMetrics struct {
-	Sending      func(messages, bytes int64)
-	Written      func(count int64)
-	SessionError func(retry bool, err error)
+	Sending                 func(messages, bytes int64)
+	Written                 func(count int64)
+	SessionError            func(retry bool, err error)
+	BufferWait, AckDuration func(time.Duration)
+	Processing, Compression RecordTopicWriterDuration
+}
+
+type RecordTopicWriterDuration func(codec rawtopiccommon.Codec, duration time.Duration, err error)
+
+func chainWriterDuration(a, b RecordTopicWriterDuration) RecordTopicWriterDuration {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	default:
+		return func(codec rawtopiccommon.Codec, duration time.Duration, err error) {
+			a(codec, duration, err)
+			b(codec, duration, err)
+		}
+	}
 }
 
 type TopicWriterMetricsFactory func(TopicWriterLabels) TopicWriterMetrics
@@ -52,6 +73,10 @@ func (c TopicWriterMetricsConfig) Bind(topic, writerName string) TopicWriterMetr
 		m.Sending = chainMetric(m.Sending, next.Sending)
 		m.Written = chainValue(m.Written, next.Written)
 		m.SessionError = chainMetric(m.SessionError, next.SessionError)
+		m.BufferWait = chainValue(m.BufferWait, next.BufferWait)
+		m.AckDuration = chainValue(m.AckDuration, next.AckDuration)
+		m.Processing = chainWriterDuration(m.Processing, next.Processing)
+		m.Compression = chainWriterDuration(m.Compression, next.Compression)
 	}
 
 	return m

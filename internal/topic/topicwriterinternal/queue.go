@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 )
@@ -34,6 +36,8 @@ type messageQueue struct {
 	OnAckReceived func(count int)
 	AckCallback   func(seqNo int64)
 	onWritten     func(count int64)
+	onAckDuration func(time.Duration)
+	ackClock      interface{ Now() time.Time }
 
 	hasNewMessages empty.Chan
 	closedErr      error
@@ -157,6 +161,7 @@ func (q *messageQueue) addMessageNeedLock(
 
 func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	ackReceivedCounter := 0
+	var durations []time.Duration
 	q.m.Lock()
 	defer func() {
 		q.m.Unlock()
@@ -167,14 +172,27 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 		if q.onWritten != nil && ackReceivedCounter > 0 {
 			q.onWritten(int64(ackReceivedCounter))
 		}
+		for _, duration := range durations {
+			q.onAckDuration(duration)
+		}
 	}()
 	if q.closed {
 		return xerrors.WithStackTrace(errAckOnClosedMessageQueue)
 	}
 
+	var ackedAt time.Time
+	if q.onAckDuration != nil && len(acks) > 0 {
+		ackedAt = q.ackClock.Now()
+	}
 	for i := range acks {
-		if err := q.ackReceivedNeedLock(acks[i].SeqNo); err != nil {
+		timing, err := q.ackReceivedNeedLock(acks[i].SeqNo)
+		if err != nil {
 			return err
+		}
+		if q.onAckDuration != nil {
+			if duration, ok := timing.AckDuration(ackedAt); ok {
+				durations = append(durations, duration)
+			}
 		}
 
 		if q.AckCallback != nil {
@@ -186,19 +204,20 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	return nil
 }
 
-func (q *messageQueue) ackReceivedNeedLock(seqNo int64) error {
+func (q *messageQueue) ackReceivedNeedLock(seqNo int64) (*topicwritercommon.MessageTiming, error) {
 	orderID, ok := q.seqNoToOrderID[seqNo]
 	if !ok {
-		return xerrors.WithStackTrace(errAckUnexpectedMessage)
+		return nil, xerrors.WithStackTrace(errAckUnexpectedMessage)
 	}
 
-	if acked := q.messagesByOrder[orderID].acked; acked != nil {
+	message := q.messagesByOrder[orderID]
+	if acked := message.acked; acked != nil {
 		close(acked)
 	}
 	delete(q.seqNoToOrderID, seqNo)
 	delete(q.messagesByOrder, orderID)
 
-	return nil
+	return message.Timing, nil
 }
 
 func (q *messageQueue) StopAddNewMessages(reason error) {

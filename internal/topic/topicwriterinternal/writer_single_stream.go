@@ -352,18 +352,26 @@ func sendMessagesToStream(
 		return false, nil
 	}
 
-	request, err := createWriteRequest(messages, targetCodec)
+	request, timed, err := createWriteRequest(messages, targetCodec)
 	if err != nil {
 		return false, err
+	}
+	if timed {
+		topicwritercommon.FinishRequestPreparation(messages, targetCodec)
 	}
 
 	var rest *rawtopicwriter.WriteRequest
 	for request != nil {
 		request, rest = cutRequestBytes(request, maxBytesPerMessage)
+		count := len(request.Messages)
+		if timed {
+			topicwritercommon.MarkFirstSend(messages[:count])
+		}
 		err = stream.Send(request)
 		if err != nil {
 			return true, xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
 		}
+		messages = messages[count:]
 		request = rest
 	}
 

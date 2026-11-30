@@ -871,7 +871,7 @@ func TestAllMessagesHasSameBufCodec(t *testing.T) {
 
 func TestCreateRawMessageData(t *testing.T) {
 	t.Run("Empty", func(t *testing.T) {
-		req, err := createWriteRequest(newTestMessagesWithContent(), rawtopiccommon.CodecRaw)
+		req, _, err := createWriteRequest(newTestMessagesWithContent(), rawtopiccommon.CodecRaw)
 		require.NoError(t, err)
 		require.Equal(t,
 			&rawtopicwriter.WriteRequest{
@@ -887,7 +887,7 @@ func TestCreateRawMessageData(t *testing.T) {
 			"a": {1, 2, 3},
 			"b": {4, 5},
 		}
-		req, err := createWriteRequest(messages, rawtopiccommon.CodecRaw)
+		req, _, err := createWriteRequest(messages, rawtopiccommon.CodecRaw)
 
 		sort.Slice(req.Messages[0].MetadataItems, func(i, j int) bool {
 			return req.Messages[0].MetadataItems[i].Key < req.Messages[0].MetadataItems[j].Key
@@ -914,7 +914,7 @@ func TestCreateRawMessageData(t *testing.T) {
 		}, req)
 	})
 	t.Run("WithSeqno", func(t *testing.T) {
-		req, err := createWriteRequest(newTestMessagesWithContent(1, 2, 3), rawtopiccommon.CodecRaw)
+		req, _, err := createWriteRequest(newTestMessagesWithContent(1, 2, 3), rawtopiccommon.CodecRaw)
 		require.NoError(t, err)
 		require.Equal(t,
 			&rawtopicwriter.WriteRequest{
@@ -1351,7 +1351,7 @@ func TestWriterReconnector_CreateMessagesWithContent(t *testing.T) {
 		w := newWriterReconnectorStopped(NewWriterReconnectorConfig(WithTrace(tracer)))
 
 		const payload = "hello world"
-		res, err := w.createMessagesWithContent([]PublicMessage{{Data: bytes.NewReader([]byte(payload))}})
+		res, err := w.createMessagesWithContent([]PublicMessage{{Data: bytes.NewReader([]byte(payload))}}, nil)
 		require.NoError(t, err)
 		require.Len(t, res, 1)
 
@@ -1375,6 +1375,7 @@ func TestWriterReconnector_CreateMessagesWithContent(t *testing.T) {
 
 		_, err := w.createMessagesWithContent(
 			[]PublicMessage{{Data: iotest.ErrReader(errors.New("read failed"))}},
+			nil,
 		)
 		require.Error(t, err)
 

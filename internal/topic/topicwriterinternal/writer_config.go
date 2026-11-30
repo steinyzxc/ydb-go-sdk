@@ -34,6 +34,10 @@ func (c *WritersCommonConfig) Topic() string {
 	return c.topic
 }
 
+func (c *WritersCommonConfig) ForcedCodec() rawtopiccommon.Codec {
+	return c.forceCodec
+}
+
 func (c *WritersCommonConfig) PartitionID() (int64, bool) {
 	switch c.partitioning.Type {
 	case rawtopicwriter.PartitioningPartitionID,
