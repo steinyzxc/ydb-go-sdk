@@ -2,9 +2,32 @@ package config
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 )
+
+func TestTopicMessageDurationsComposition(t *testing.T) {
+	var c Common
+	var recorded [2][]TopicMessageDurations
+	for i := range recorded {
+		AddTopicReaderMetrics(&c, func(TopicReaderLabels, bool) TopicReaderMetrics {
+			return TopicReaderMetrics{MessageDurations: func(topic string, durations TopicMessageDurations) {
+				require.Equal(t, "/orders", topic)
+				recorded[i] = append(recorded[i], durations)
+			}}
+		})
+	}
+	sample := TopicMessageDurations{
+		Codec: rawtopiccommon.CodecGzip, Processing: time.Second, Compression: time.Millisecond,
+	}
+	NewTopicReaderMetricsConfig(&c, "", "").Bind("", "", false).MessageDurations("/orders", sample)
+	for _, samples := range recorded {
+		require.Equal(t, []TopicMessageDurations{sample}, samples)
+	}
+}
 
 func TestTopicReaderMetricsComposition(t *testing.T) {
 	var c Common

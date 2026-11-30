@@ -3,6 +3,9 @@ package config
 import (
 	"path"
 	"slices"
+	"time"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 )
 
 type TopicReaderLabels struct {
@@ -13,12 +16,21 @@ type TopicCommitMetrics struct {
 	Queued, Acknowledged func(count int64)
 }
 
+type TopicMessageDurations struct {
+	Codec                   rawtopiccommon.Codec
+	Processing, Compression time.Duration
+	Failed                  bool
+}
+
+type RecordTopicMessageDurations func(topic string, durations TopicMessageDurations)
+
 type TopicReaderMetrics struct {
 	Received, Delivered           func(topic string, count int)
 	ReceivedBytes                 func(count int)
 	SessionError                  func(retry bool, err error)
 	BindCommit                    func(topic string) TopicCommitMetrics
 	BufferMessages, CreditBalance func(delta int64)
+	MessageDurations              RecordTopicMessageDurations
 }
 
 type TopicReaderMetricsFactory func(labels TopicReaderLabels, listener bool) TopicReaderMetrics
@@ -109,6 +121,7 @@ func (c TopicReaderMetricsConfig) Bind(consumer, readerName string, listener boo
 		m.BindCommit = chainCommit(m.BindCommit, next.BindCommit)
 		m.BufferMessages = chainValue(m.BufferMessages, next.BufferMessages)
 		m.CreditBalance = chainValue(m.CreditBalance, next.CreditBalance)
+		m.MessageDurations = chainMetric(m.MessageDurations, next.MessageDurations)
 	}
 
 	return m

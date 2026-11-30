@@ -3,8 +3,11 @@ package topicreadercommon
 import (
 	"context"
 	"errors"
+	"time"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
@@ -62,10 +65,16 @@ func NewBatchFromStream(
 	decoders *MultiDecoder,
 	session *PartitionSession,
 	sb rawtopicreader.Batch, //nolint:gocritic
+	record config.RecordTopicMessageDurations,
 ) (*PublicBatch, error) {
 	messages := make([]*PublicMessage, len(sb.MessageData))
 	prevOffset := session.LastReceivedMessageOffset()
+	measure := record != nil && sb.Codec != rawtopiccommon.CodecRaw
 	for i := range sb.MessageData {
+		var start time.Time
+		if measure {
+			start = time.Now()
+		}
 		sMess := &sb.MessageData[i]
 
 		dstMess := &PublicMessage{}
@@ -94,6 +103,9 @@ func NewBatchFromStream(
 		}
 
 		prevOffset = sMess.Offset
+		if measure {
+			dstMess.data.measureDurations(record, session.Topic, sb.Codec, time.Since(start))
+		}
 	}
 
 	session.SetLastReceivedMessageOffset(prevOffset)
