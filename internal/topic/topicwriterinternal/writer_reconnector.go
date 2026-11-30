@@ -69,6 +69,8 @@ var (
 type WriterReconnectorConfig struct {
 	WritersCommonConfig
 
+	WriterName                   string
+	Metrics                      config.TopicWriterMetrics
 	MaxMessageSize               int
 	MaxQueueLen                  int
 	Common                       config.Common
@@ -255,6 +257,7 @@ func newWriterReconnectorStopped(
 
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
+	res.queue.onWritten = cfg.Metrics.Written
 
 	for codec, encoder := range cfg.AdditionalEncoders {
 		res.encodersMap.AddSharedEncoder(codec, encoder)
@@ -353,7 +356,7 @@ func (w *WriterReconnector) writePrepared(
 	ctx context.Context,
 	messageCount int,
 	prepareMessages func() ([]topicwritercommon.MessageWithDataContent, error),
-	preserveAssignedFields bool,
+	internal bool,
 ) (resErr error) {
 	if err := w.background.CloseReason(); err != nil {
 		return xerrors.WithStackTrace(fmt.Errorf("%w: %w", ErrPublicWriterClosed, err))
@@ -382,22 +385,29 @@ func (w *WriterReconnector) writePrepared(
 		return err
 	}
 
-	return w.writeCommon(ctx, messages, &semaphoreWeight, preserveAssignedFields)
+	return w.writeCommon(ctx, messages, &semaphoreWeight, internal)
 }
 
 func (w *WriterReconnector) writeCommon(
 	ctx context.Context,
 	messages []topicwritercommon.MessageWithDataContent,
 	semaphoreWeight *int64,
-	preserveAssignedFields bool,
+	internal bool,
 ) (resErr error) {
 	if err := w.checkMessages(messages); err != nil {
 		return err
 	}
 
-	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
+	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, internal)
 	if err != nil {
 		return err
+	}
+	if sending := w.cfg.Metrics.Sending; !internal && sending != nil {
+		var bytes int64
+		for i := range messages {
+			bytes += int64(messages[i].BufUncompressedSize)
+		}
+		sending(int64(len(messages)), bytes)
 	}
 	defer func() {
 		if resErr != nil {
@@ -539,27 +549,17 @@ func (w *WriterReconnector) close(ctx context.Context, reason error) (resErr err
 
 func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 	attempt := 0
-	createStreamContext := func() (context.Context, context.CancelFunc) {
-		return xcontext.WithCancel(ctx)
-	}
-
-	//nolint:ineffassign,staticcheck,wastedassign
-	streamCtx, streamCtxCancel := createStreamContext()
-
-	defer streamCtxCancel()
 
 	var reconnectReason error
 	var prevAttemptTime time.Time
 	var startOfRetries time.Time
 	connectionEstablished := false
+	var sessionFailure bool
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-
-		streamCtxCancel()
-		streamCtx, streamCtxCancel = createStreamContext()
 
 		now := time.Now()
 		if startOfRetries.IsZero() || (connectionEstablished &&
@@ -572,7 +572,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 		prevAttemptTime = now
 
 		if reconnectReason != nil {
-			if w.handleReconnectRetry(ctx, reconnectReason, attempt, startOfRetries) {
+			if w.handleReconnectRetry(ctx, reconnectReason, sessionFailure, attempt, startOfRetries) {
 				return
 			}
 		}
@@ -587,44 +587,49 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			attempt,
 		)
 
+		streamCtx, streamCtxCancel := xcontext.WithCancel(ctx)
 		writer, err := w.startWriteStream(streamCtx)
 		connectionEstablished = err == nil
 		w.onWriterChange(writer)
 		onStreamError := onWriterStarted(err)
 		if err == nil {
-			reconnectReason = writer.WaitClose(ctx)
+			sessionFailure, reconnectReason = writer.WaitClose(ctx)
 			startOfRetries = time.Now()
 		} else {
+			sessionFailure = true
 			reconnectReason = err
 		}
 		onStreamError(reconnectReason)
+		streamCtxCancel()
 	}
 }
 
 func (w *WriterReconnector) handleReconnectRetry(
 	ctx context.Context,
 	reconnectReason error,
+	sessionFailure bool,
 	attempt int,
 	startOfRetries time.Time,
 ) bool {
 	retryDuration := w.cfg.clock.Since(startOfRetries)
-	if backoff, stopRetryReason := topic.RetryDecision(
-		reconnectReason,
-		w.retrySettings,
-		retryDuration,
-	); stopRetryReason == nil {
-		delay := backoff.Delay(attempt)
-		delayTimer := w.cfg.clock.NewTimer(delay)
+	backoff, stopRetryReason := topic.RetryDecision(reconnectReason, w.retrySettings, retryDuration)
+	retry := stopRetryReason == nil
+	if retry {
+		delayTimer := w.cfg.clock.NewTimer(backoff.Delay(attempt))
+		defer delayTimer.Stop()
 		select {
 		case <-ctx.Done():
-			delayTimer.Stop()
-
 			return true
 		case <-delayTimer.Chan():
-			delayTimer.Stop() // no really need, stop for common style only
-			// pass
 		}
-	} else {
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	if count := w.cfg.Metrics.SessionError; sessionFailure && count != nil {
+		count(retry, reconnectReason)
+	}
+	if !retry {
 		_ = w.close(ctx, fmt.Errorf("%w, was retried (%v)", stopRetryReason, retryDuration))
 
 		return true
@@ -668,17 +673,11 @@ func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (in
 	return w.cfg.probeWriterPartition(xcontext.MergeContexts(ctx, w.cfg.LogContext))
 }
 
-func (w *WriterReconnector) startWriteStream(ctx context.Context) (writer *SingleStreamWriter, err error) {
+func (w *WriterReconnector) startWriteStream(ctx context.Context) (*SingleStreamWriter, error) {
 	// connectCtx with timeout applies only to the connection phase,
 	// allowing the main stream context to remain active after exiting this method
 	connectCtx, stopConnectCtx := xcontext.WithStoppableTimeoutCause(ctx, w.cfg.connectTimeout, errConnTimeout)
-	defer func() {
-		// If the context was cancelled during connection (the stream was cancelled),
-		// we should return a timeout error
-		if !stopConnectCtx() && err == nil {
-			err = context.Cause(connectCtx)
-		}
-	}()
+	defer stopConnectCtx()
 
 	singleStreamConfig := w.cfg.WritersCommonConfig
 	if w.cfg.directWriteEnabled {
@@ -726,7 +725,7 @@ func (w *WriterReconnector) startWriteStream(ctx context.Context) (writer *Singl
 		ep,
 	)
 
-	return NewSingleStreamWriter(connectCtx, streamCfg)
+	return NewSingleStreamWriter(connectCtx, streamCfg, stopConnectCtx)
 }
 
 func (w *WriterReconnector) needReceiveLastSeqNo() bool {

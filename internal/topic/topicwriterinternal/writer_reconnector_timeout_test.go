@@ -174,6 +174,7 @@ func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) 
 						}
 
 						return &rawtopicwriter.InitResult{
+							LastSeqNo:       int64(streamAttempt),
 							SupportedCodecs: rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecRaw},
 						}, nil
 					}
@@ -198,6 +199,9 @@ func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) 
 
 		require.NoError(t, writer.Write(ctx, newTestMessages(1)))
 		require.Equal(t, 2, <-written)
+		info, err := writer.WaitInitInfo(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, info.LastSeqNum)
 	})
 }
 

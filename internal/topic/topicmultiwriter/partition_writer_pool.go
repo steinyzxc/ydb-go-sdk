@@ -60,8 +60,16 @@ func newPartitionWriterPool(
 	return p
 }
 
-func (p *partitionWriterPool) getProducerID(partitionID int64) string {
-	return fmt.Sprintf("%s-%d", p.cfg.ProducerIDPrefix, partitionID)
+func (p *partitionWriterPool) childConfig(partitionID int64) topicwriterinternal.WriterReconnectorConfig {
+	cfg := *p.writerCfg
+	cfg.MultiMode = true
+	// The parent counts message admissions and acknowledgements across partition splits.
+	// Each child still reports its own session failures.
+	cfg.Metrics.Sending = nil
+	cfg.Metrics.Written = nil
+	topicwriterinternal.WithProducerID(fmt.Sprintf("%s-%d", p.cfg.ProducerIDPrefix, partitionID))(&cfg)
+
+	return cfg
 }
 
 func (p *partitionWriterPool) createDirectWriter(partitionID int64) (writer, error) {
@@ -74,10 +82,9 @@ func (p *partitionWriterPool) createDirectWriter(partitionID int64) (writer, err
 	}
 
 	var (
-		writerCfg = *p.writerCfg
+		writerCfg = p.childConfig(partitionID)
 		opts      = []topicwriterinternal.PublicWriterOption{
 			topicwriterinternal.WithPartitioning(topicwriterinternal.NewPartitioningWithPartitionID(partitionID)),
-			topicwriterinternal.WithProducerID(p.getProducerID(partitionID)),
 			topicwriterinternal.WithAutoSetSeqNo(false),
 			topicwriterinternal.WithOnAckReceivedCallback(func(seqNo int64) {
 				p.ackCallback(partitionID, seqNo)
@@ -103,7 +110,6 @@ func (p *partitionWriterPool) createDirectWriter(partitionID int64) (writer, err
 		}
 	)
 
-	writerCfg.MultiMode = true
 	for _, opt := range opts {
 		opt(&writerCfg)
 	}
