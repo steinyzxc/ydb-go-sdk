@@ -15,6 +15,8 @@ type topicReaderDurations struct {
 const (
 	codecLabel   = "codec"
 	outcomeLabel = "outcome"
+	outcomeOK    = "ok"
+	outcomeError = "error"
 )
 
 func newTopicReaderDurations(reader Config) topicReaderDurations {
@@ -46,9 +48,9 @@ func (v topicReaderDurations) bind(info internalConfig.TopicReaderLabels) intern
 		if !ok {
 			labels := format.values(info)
 			labels[topicLabel], labels[codecLabel] = topic, k.codec
-			labels[outcomeLabel], labels[format.errorType] = "ok", ""
+			labels[outcomeLabel], labels[format.errorType] = outcomeOK, ""
 			if k.failed {
-				labels[outcomeLabel], labels[format.errorType] = "error", "decode_error"
+				labels[outcomeLabel], labels[format.errorType] = outcomeError, "decode_error"
 			}
 			entry, _ = byLabels.LoadOrStore(k, timers{
 				processing:  v.processing.With(maps.Clone(labels)),
@@ -63,6 +65,8 @@ func (v topicReaderDurations) bind(info internalConfig.TopicReaderLabels) intern
 
 func topicDurationCodec(codec rawtopiccommon.Codec) string {
 	switch codec {
+	case rawtopiccommon.CodecRaw:
+		return "raw"
 	case rawtopiccommon.CodecGzip:
 		return "gzip"
 	case rawtopiccommon.CodecLzop:

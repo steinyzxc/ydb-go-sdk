@@ -2,6 +2,7 @@ package topicmultiwriter
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal"
@@ -51,6 +52,28 @@ func (b *inflightBuffer) acquireMessage(ctx context.Context) error {
 	case b.messagesSema <- struct{}{}:
 		return nil
 	}
+}
+
+// acquireForWrite measures only a capacity miss. An available slot needs no clock read.
+func (b *inflightBuffer) acquireForWrite(
+	ctx context.Context,
+	cfg *topicwriterinternal.WriterReconnectorConfig,
+) (wait time.Duration, waited bool, err error) {
+	if cfg.Metrics.BufferWait == nil || ctx.Err() != nil || b.ctx.Err() != nil {
+		return 0, false, b.acquireMessage(ctx)
+	}
+	select {
+	case b.messagesSema <- struct{}{}:
+		return 0, false, nil
+	default:
+	}
+
+	start := cfg.Now()
+	if err := b.acquireMessage(ctx); err != nil {
+		return 0, false, err
+	}
+
+	return max(cfg.Now().Sub(start), 0), true, nil
 }
 
 func (b *inflightBuffer) releaseMessage() {

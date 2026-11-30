@@ -1,3 +1,4 @@
+* Added topic writer histograms for queue-capacity waits, message preparation, compression, and server acknowledgements. The metrics observability-chain version is now `ydb-sdk-metrics/0.7.0`. See [METRICS.md](METRICS.md).
 * Added counters for messages and payload bytes admitted by topic writers, acknowledged messages, and writer session errors. Enable them with `topicoptions.WithWriterName`. The metrics observability-chain version is now `ydb-sdk-metrics/0.6.0`. See [METRICS.md](METRICS.md).
 * Added per-message processing and decompression duration histograms for topic readers and listeners. The metrics observability-chain version is now `ydb-sdk-metrics/0.5.0`. See [METRICS.md](METRICS.md).
 * Added per-topic commit counters and gauges for buffered messages and outstanding read credit to topic readers and listeners. The metrics observability-chain version is now `ydb-sdk-metrics/0.4.0`. See [METRICS.md](METRICS.md).

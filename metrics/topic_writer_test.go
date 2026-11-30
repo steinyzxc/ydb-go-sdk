@@ -87,7 +87,7 @@ func TestTopicWriterCounters(t *testing.T) {
 	}
 }
 
-func TestTopicWriterCounterDetails(t *testing.T) {
+func TestTopicWriterMetricDetails(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		mask              trace.Details
@@ -105,6 +105,11 @@ func TestTopicWriterCounterDetails(t *testing.T) {
 			factory := topicWriterMetrics(cfg)
 			details = ^details
 			require.Len(t, cfg.vectors, tc.vectors)
+			if tc.stream {
+				require.Len(t, cfg.timers, 4)
+			} else {
+				require.Empty(t, cfg.timers)
+			}
 			if tc.vectors == 0 {
 				require.Nil(t, factory)
 
@@ -113,6 +118,10 @@ func TestTopicWriterCounterDetails(t *testing.T) {
 			m := factory(internalConfig.TopicWriterLabels{WriterName: "orders"})
 			require.Equal(t, tc.stream, m.Sending != nil)
 			require.Equal(t, tc.stream, m.Written != nil)
+			require.Equal(t, tc.stream, m.BufferWait != nil)
+			require.Equal(t, tc.stream, m.AckDuration != nil)
+			require.Equal(t, tc.stream, m.Processing != nil)
+			require.Equal(t, tc.stream, m.Compression != nil)
 			require.Equal(t, tc.lifecycle, m.SessionError != nil)
 		})
 	}

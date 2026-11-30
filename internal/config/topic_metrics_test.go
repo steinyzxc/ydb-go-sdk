@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -8,6 +9,32 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 )
+
+func TestTopicWriterDurationComposition(t *testing.T) {
+	var c Common
+	var recorded [2][]time.Duration
+	failure := errors.New("preparation failed")
+	for i := range recorded {
+		AddTopicWriterMetrics(&c, func(TopicWriterLabels) TopicWriterMetrics {
+			add := func(duration time.Duration) { recorded[i] = append(recorded[i], duration) }
+			addCodec := func(codec rawtopiccommon.Codec, duration time.Duration, err error) {
+				require.Equal(t, rawtopiccommon.CodecGzip, codec)
+				require.ErrorIs(t, err, failure)
+				add(duration)
+			}
+
+			return TopicWriterMetrics{BufferWait: add, AckDuration: add, Processing: addCodec, Compression: addCodec}
+		})
+	}
+	m := NewTopicWriterMetricsConfig(&c, "", "").Bind("orders", "writer")
+	m.BufferWait(time.Second)
+	m.AckDuration(2 * time.Second)
+	m.Processing(rawtopiccommon.CodecGzip, 3*time.Second, failure)
+	m.Compression(rawtopiccommon.CodecGzip, 4*time.Second, failure)
+	for _, samples := range recorded {
+		require.Equal(t, []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second}, samples)
+	}
+}
 
 func TestTopicMessageDurationsComposition(t *testing.T) {
 	var c Common

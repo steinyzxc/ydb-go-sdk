@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
@@ -38,16 +39,24 @@ func NewEncoder(create PublicCreateEncoderFunc) *Encoder {
 }
 
 func (e *Encoder) EncodeBytes(target io.Writer, data []byte) (int, error) {
-	return e.encode(target, func(enc io.Writer) (int, error) {
+	return e.encode(target, writeBytes(data), codecUnknown, nil)
+}
+
+func writeBytes(data []byte) func(io.Writer) (int, error) {
+	return func(enc io.Writer) (int, error) {
 		return enc.Write(data)
-	})
+	}
 }
 
 // EncodeFrom compresses the data of source without copying it into an intermediate buffer.
 // The source must write all its data in a single Write, as bytes.Reader and bytes.Buffer do,
 // so the encoder gets the same writes as with EncodeBytes.
 func (e *Encoder) EncodeFrom(target io.Writer, source io.WriterTo) (int, error) {
-	return e.encode(target, func(enc io.Writer) (int, error) {
+	return e.encode(target, writeFrom(source), codecUnknown, nil)
+}
+
+func writeFrom(source io.WriterTo) func(io.Writer) (int, error) {
+	return func(enc io.Writer) (int, error) {
 		n, err := source.WriteTo(enc)
 		if err == nil && n == 0 {
 			// keep the Write before Close that EncodeBytes does for empty data
@@ -55,21 +64,29 @@ func (e *Encoder) EncodeFrom(target io.Writer, source io.WriterTo) (int, error) 
 		}
 
 		return int(n), err
-	})
+	}
 }
 
-func (e *Encoder) encode(target io.Writer, write func(enc io.Writer) (int, error)) (int, error) {
+func (e *Encoder) encode(
+	target io.Writer, write func(enc io.Writer) (int, error), codec rawtopiccommon.Codec, timing *MessageTiming,
+) (int, error) {
 	enc, err := e.newWriter(target)
 	if err != nil {
 		return 0, err
 	}
-	n, err := write(enc)
-	if err != nil {
-		_ = enc.Close()
-
-		return 0, err
+	timed := timing != nil && timing.metrics.Compression != nil && codec != rawtopiccommon.CodecRaw
+	var start time.Time
+	if timed {
+		start = timing.clock.Now()
 	}
-	if err = enc.Close(); err != nil {
+	n, err := write(enc)
+	if closeErr := enc.Close(); err == nil {
+		err = closeErr
+	}
+	if timed {
+		timing.metrics.Compression(codec, max(timing.clock.Now().Sub(start), 0), err)
+	}
+	if err != nil {
 		return 0, err
 	}
 	if reusable, ok := enc.(PublicResetableWriter); ok {
@@ -124,22 +141,28 @@ func (e *MultiEncoder) AddSharedEncoder(codec rawtopiccommon.Codec, encoder *Enc
 }
 
 func (e *MultiEncoder) Encode(codec rawtopiccommon.Codec, target io.Writer, source io.Reader) (int, error) {
+	return e.encode(codec, target, source, nil)
+}
+
+func (e *MultiEncoder) encode(
+	codec rawtopiccommon.Codec, target io.Writer, source io.Reader, timing *MessageTiming,
+) (int, error) {
 	switch src := source.(type) {
 	case *strings.Reader:
 		// strings.Reader.WriteTo would convert the whole string to a new []byte
 		// for writers without WriteString, so copy it into a pooled buffer instead.
-		return e.encodeBuffered(codec, target, func(buf *bytes.Buffer) error {
+		return e.encodeBuffered(codec, target, timing, func(buf *bytes.Buffer) error {
 			buf.Grow(src.Len())
 			_, err := src.WriteTo(buf)
 
 			return err
 		})
 	case *bytes.Reader:
-		return e.encodeFrom(codec, target, src)
+		return e.encodeFrom(codec, target, src, timing)
 	case *bytes.Buffer:
-		return e.encodeFrom(codec, target, src)
+		return e.encodeFrom(codec, target, src, timing)
 	default:
-		return e.encodeBuffered(codec, target, func(buf *bytes.Buffer) error {
+		return e.encodeBuffered(codec, target, timing, func(buf *bytes.Buffer) error {
 			_, err := buf.ReadFrom(src)
 
 			return err
@@ -147,18 +170,21 @@ func (e *MultiEncoder) Encode(codec rawtopiccommon.Codec, target io.Writer, sour
 	}
 }
 
-func (e *MultiEncoder) encodeFrom(codec rawtopiccommon.Codec, target io.Writer, source io.WriterTo) (int, error) {
+func (e *MultiEncoder) encodeFrom(
+	codec rawtopiccommon.Codec, target io.Writer, source io.WriterTo, timing *MessageTiming,
+) (int, error) {
 	encoder, ok := e.m[codec]
 	if !ok {
 		return 0, errUnexpectedEncodeCodec(codec)
 	}
 
-	return encoder.EncodeFrom(target, source)
+	return encoder.encode(target, writeFrom(source), codec, timing)
 }
 
 func (e *MultiEncoder) encodeBuffered(
 	codec rawtopiccommon.Codec,
 	target io.Writer,
+	timing *MessageTiming,
 	fill func(buf *bytes.Buffer) error,
 ) (int, error) {
 	buf := e.bp.GetOrNew()
@@ -169,12 +195,18 @@ func (e *MultiEncoder) encodeBuffered(
 		return 0, err
 	}
 
-	return e.EncodeBytes(codec, target, buf.Bytes())
+	return e.encodeBytes(codec, target, buf.Bytes(), timing)
 }
 
 func (e *MultiEncoder) EncodeBytes(codec rawtopiccommon.Codec, target io.Writer, data []byte) (int, error) {
+	return e.encodeBytes(codec, target, data, nil)
+}
+
+func (e *MultiEncoder) encodeBytes(
+	codec rawtopiccommon.Codec, target io.Writer, data []byte, timing *MessageTiming,
+) (int, error) {
 	if encoder, ok := e.m[codec]; ok {
-		return encoder.EncodeBytes(target, data)
+		return encoder.encode(target, writeBytes(data), codec, timing)
 	}
 
 	return 0, errUnexpectedEncodeCodec(codec)

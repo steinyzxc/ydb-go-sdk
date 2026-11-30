@@ -258,6 +258,10 @@ func newWriterReconnectorStopped(
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
 	res.queue.onWritten = cfg.Metrics.Written
+	res.queue.onAckDuration = cfg.Metrics.AckDuration
+	if res.queue.onAckDuration != nil {
+		res.queue.ackClock = cfg.clock
+	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
 		res.encodersMap.AddSharedEncoder(codec, encoder)
@@ -306,16 +310,18 @@ func (w *WriterReconnector) Write(ctx context.Context, messages []PublicMessage)
 		return err
 	}
 
-	return w.writePrepared(ctx, len(messages), func() ([]topicwritercommon.MessageWithDataContent, error) {
-		return w.createMessagesWithContent(messages)
-	}, false)
+	prepare := func(timings []topicwritercommon.MessageTiming) ([]messageWithDataContent, error) {
+		return w.createMessagesWithContent(messages, timings)
+	}
+
+	return w.writePrepared(ctx, len(messages), prepare, false)
 }
 
 func (w *WriterReconnector) WriteInternal(
 	ctx context.Context,
 	messages []topicwritercommon.MessageWithDataContent,
 ) (resErr error) {
-	return w.writePrepared(ctx, len(messages), func() ([]topicwritercommon.MessageWithDataContent, error) {
+	return w.writePrepared(ctx, len(messages), func([]topicwritercommon.MessageTiming) ([]messageWithDataContent, error) {
 		return messages, nil
 	}, true)
 }
@@ -330,32 +336,40 @@ func (w *WriterReconnector) validateWriteMessages(messages []PublicMessage) erro
 	return nil
 }
 
-// acquireQueueSpaceForWrite reserves capacity in the internal message queue for weight messages.
-// On success the caller must release the same weight with w.semaphore.Release (typically in defer).
-func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weight int64) error {
-	if w.cfg.ErrOnQueueFull {
-		// Non-blocking path: fail fast with ErrPublicQueueIsFull when the queue has no room.
-		// This lets callers avoid unbounded memory growth and implement their own back-pressure.
-		if !w.semaphore.TryAcquire(weight) {
-			return xerrors.WithStackTrace(ErrPublicQueueIsFull)
-		}
+const noBufferWait = time.Duration(-1)
 
-		return nil
+func (w *WriterReconnector) acquireQueueSpaceForWrite(
+	ctx context.Context, weight int64, measureWait bool,
+) (time.Duration, error) {
+	if w.cfg.ErrOnQueueFull || (measureWait && ctx.Err() == nil) {
+		if w.semaphore.TryAcquire(weight) {
+			return noBufferWait, nil
+		}
+		if w.cfg.ErrOnQueueFull {
+			return noBufferWait, xerrors.WithStackTrace(ErrPublicQueueIsFull)
+		}
 	}
 
+	var start time.Time
+	if measureWait {
+		start = w.cfg.Now()
+	}
 	if err := w.semaphore.Acquire(ctx, weight); err != nil {
-		return xerrors.WithStackTrace(
+		return noBufferWait, xerrors.WithStackTrace(
 			fmt.Errorf("ydb: timeout waiting for queue space to become available: %w", err),
 		)
 	}
+	if measureWait {
+		return max(w.cfg.Now().Sub(start), 0), nil
+	}
 
-	return nil
+	return noBufferWait, nil
 }
 
 func (w *WriterReconnector) writePrepared(
 	ctx context.Context,
 	messageCount int,
-	prepareMessages func() ([]topicwritercommon.MessageWithDataContent, error),
+	prepareMessages func([]topicwritercommon.MessageTiming) ([]messageWithDataContent, error),
 	internal bool,
 ) (resErr error) {
 	if err := w.background.CloseReason(); err != nil {
@@ -369,45 +383,37 @@ func (w *WriterReconnector) writePrepared(
 	}
 
 	semaphoreWeight := int64(messageCount)
-	if err := w.acquireQueueSpaceForWrite(ctx, semaphoreWeight); err != nil {
+	wait, err := w.acquireQueueSpaceForWrite(ctx, semaphoreWeight, !internal && w.cfg.Metrics.BufferWait != nil)
+	if err != nil {
 		return err
 	}
 	defer func() {
 		w.semaphore.Release(semaphoreWeight)
 	}()
 
+	var timings []topicwritercommon.MessageTiming
+	if !internal {
+		timings = topicwritercommon.NewMessageTimings(
+			&w.cfg.Metrics, &w.cfg, w.cfg.forceCodec != rawtopiccommon.CodecUNSPECIFIED, messageCount,
+		)
+	}
 	if err := w.waitFirstInitResponse(ctx); err != nil {
 		return err
 	}
 
-	messages, err := prepareMessages()
+	messages, err := prepareMessages(timings)
+	if err == nil {
+		err = w.checkMessages(messages)
+	}
+	var waiter MessageQueueAckWaiter
+	if err == nil {
+		waiter, err = w.addMessageToInternalQueueWithLock(messages, &semaphoreWeight, internal)
+	}
+	if !internal {
+		w.recordAdmission(messages, timings, wait, err)
+	}
 	if err != nil {
 		return err
-	}
-
-	return w.writeCommon(ctx, messages, &semaphoreWeight, internal)
-}
-
-func (w *WriterReconnector) writeCommon(
-	ctx context.Context,
-	messages []topicwritercommon.MessageWithDataContent,
-	semaphoreWeight *int64,
-	internal bool,
-) (resErr error) {
-	if err := w.checkMessages(messages); err != nil {
-		return err
-	}
-
-	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, internal)
-	if err != nil {
-		return err
-	}
-	if sending := w.cfg.Metrics.Sending; !internal && sending != nil {
-		var bytes int64
-		for i := range messages {
-			bytes += int64(messages[i].BufUncompressedSize)
-		}
-		sending(int64(len(messages)), bytes)
 	}
 	defer func() {
 		if resErr != nil {
@@ -420,6 +426,27 @@ func (w *WriterReconnector) writeCommon(
 	}
 
 	return w.queue.Wait(ctx, waiter)
+}
+
+func (w *WriterReconnector) recordAdmission(
+	messages []messageWithDataContent, timings []topicwritercommon.MessageTiming, wait time.Duration, err error,
+) {
+	if w.cfg.forceCodec != rawtopiccommon.CodecUNSPECIFIED || err != nil {
+		topicwritercommon.FinishBatchAdmission(timings, w.cfg.forceCodec, err)
+	}
+	if err != nil {
+		return
+	}
+	if wait != noBufferWait {
+		w.cfg.Metrics.BufferWait(wait)
+	}
+	if sending := w.cfg.Metrics.Sending; sending != nil {
+		var bytes int64
+		for i := range messages {
+			bytes += int64(messages[i].BufUncompressedSize)
+		}
+		sending(int64(len(messages)), bytes)
+	}
 }
 
 func (w *WriterReconnector) addMessageToInternalQueueWithLock(
@@ -463,10 +490,15 @@ func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) err
 	return nil
 }
 
-func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) ([]messageWithDataContent, error) {
+func (w *WriterReconnector) createMessagesWithContent(
+	messages []PublicMessage, timings []topicwritercommon.MessageTiming,
+) ([]messageWithDataContent, error) {
 	res := make([]messageWithDataContent, 0, len(messages))
 	for i := range messages {
 		mess := newMessageDataWithContent(messages[i], w.encodersMap)
+		if len(timings) > 0 {
+			mess.Timing = &timings[i]
+		}
 		res = append(res, mess)
 	}
 
@@ -884,11 +916,12 @@ func splitMessagesByBufCodec(messages []messageWithDataContent) (res [][]message
 
 func createWriteRequest(messages []messageWithDataContent, targetCodec rawtopiccommon.Codec) (
 	res *rawtopicwriter.WriteRequest,
+	timed bool,
 	err error,
 ) {
 	for i := 1; i < len(messages); i++ {
 		if messages[i-1].Tx != messages[i].Tx {
-			return nil, xerrors.WithStackTrace(errDiffetentTransactions)
+			return nil, false, xerrors.WithStackTrace(errDiffetentTransactions)
 		}
 	}
 
@@ -902,13 +935,14 @@ func createWriteRequest(messages []messageWithDataContent, targetCodec rawtopicc
 	res.Codec = targetCodec
 	res.Messages = make([]rawtopicwriter.MessageData, len(messages))
 	for i := range messages {
+		timed = timed || messages[i].Timing != nil
 		res.Messages[i], err = createRawMessageData(res.Codec, &messages[i])
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	return res, nil
+	return res, timed, nil
 }
 
 func createRawMessageData(

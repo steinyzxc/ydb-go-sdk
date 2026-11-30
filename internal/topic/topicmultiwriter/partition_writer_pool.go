@@ -63,10 +63,12 @@ func newPartitionWriterPool(
 func (p *partitionWriterPool) childConfig(partitionID int64) topicwriterinternal.WriterReconnectorConfig {
 	cfg := *p.writerCfg
 	cfg.MultiMode = true
-	// The parent counts message admissions and acknowledgements across partition splits.
-	// Each child still reports its own session failures.
+	// The parent owns admission and acknowledgements across partition splits.
+	// Children still encode and send the shared messages and report their own session failures.
 	cfg.Metrics.Sending = nil
 	cfg.Metrics.Written = nil
+	cfg.Metrics.BufferWait = nil
+	cfg.Metrics.AckDuration = nil
 	topicwriterinternal.WithProducerID(fmt.Sprintf("%s-%d", p.cfg.ProducerIDPrefix, partitionID))(&cfg)
 
 	return cfg
